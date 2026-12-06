@@ -25,7 +25,7 @@ const state = {
   uploadReport: null,
   loadedAt: 0,
   suggestions: [],
-  adminTab: "main",
+  adminTab: "overblik",
   sugFilter: "pending",
   sugQueue: null,
   sugCursor: null,
@@ -876,19 +876,6 @@ function uploadSection() {
     summary, list, h("div", { class: "actions center" }, upload), status, report);
 }
 
-// Til test: sletter valg. target = null betyder alle.
-async function resetVotes(target, name) {
-  const who = target ? `${name}s valg` : "ALLES valg";
-  if (!confirm(`Slet ${who}? Det kan ikke fortrydes.`)) return;
-  try {
-    await must(db.rpc("reset_votes", { target }));
-    state.queue = null;
-    await refresh();
-  } catch (err) {
-    fail(err);
-  }
-}
-
 // Hvor langt hver person er, som små fremdriftsbjælker.
 function progressSection() {
   return h("section", { class: "panel" },
@@ -966,32 +953,6 @@ function suggestionTile() {
       h("h2", { text: `${pending} navneforslag venter` }),
       h("p", { class: "muted", text: "En AI har foreslået navne og beskrivelser ud fra fotoene. Arvingerne ser dem først, når du har godkendt dem." })),
     h("button", { class: "primary", text: "Gennemse forslag", onclick: () => { state.adminTab = "forslag"; render(); window.scrollTo(0, 0); } }));
-}
-
-// Kun til test; fjernes sammen med reset_votes() og reset_draw() før den rigtige lodtrækning.
-function testTools() {
-  const act = (fn, question) => async () => {
-    if (!confirm(question)) return;
-    try { await must(db.rpc(fn)); state.filter = null; await refresh(); } catch (err) { fail(err); }
-  };
-  const rows = [];
-  if (state.phase === "voting") {
-    for (const p of state.progress.filter((x) => x.voted > 0)) {
-      rows.push(h("li", {}, h("span", { class: "grow", text: `${p.display_name}s valg` }),
-        h("button", { class: "danger", text: "Slet", onclick: () => resetVotes(p.user_id, p.display_name) })));
-    }
-    if (rows.length) rows.push(h("li", {}, h("span", { class: "grow", text: "Alles valg" }),
-      h("button", { class: "danger", text: "Slet", onclick: () => resetVotes(null) })));
-  }
-  if (state.phase === "drawn") {
-    rows.push(h("li", {}, h("span", { class: "grow", text: "Lodtrækningen (gå tilbage til lukket afstemning)" }),
-      h("button", { class: "danger", text: "Nulstil", onclick: act("reset_draw", "Slet resultatet og gå tilbage til lukket afstemning? Valgene bevares, og der kan trækkes igen.") })));
-  }
-  if (!rows.length) return null;
-  return h("details", { class: "panel quiet" },
-    h("summary", { text: "Testværktøjer" }),
-    h("p", { class: "small muted", text: "Kun til afprøvning. Skal fjernes før den rigtige lodtrækning." }),
-    h("ul", { class: "rows plain" }, rows));
 }
 
 // Listen over ting, med søgning og en Ret-knap pr. ting.
@@ -1307,7 +1268,7 @@ function adminView() {
 
   if (state.adminTab === "forslag") return [hero("Administration"), ...suggestionsView(nav)];
   const body = {
-    overblik: () => [phaseSection(), suggestionTile(), progressSection(), testTools()],
+    overblik: () => [phaseSection(), suggestionTile(), progressSection()],
     ting: () => [itemsSection()],
     tilfoej: () => [uploadSection()],
   }[state.adminTab]();
@@ -1355,8 +1316,16 @@ function start() {
         state.cursor = null;
         state.search = "";
         state.category = null;
-        state.adminTab = "main";
+        state.place = null;
+        state.adminTab = "overblik";
         state.sugQueue = null;
+        state.sugCursor = null;
+        state.uploadReport = null;
+        // Billeder og valg fra den forrige person må ikke blive liggende på en delt computer.
+        for (const key of ["items", "votes", "results", "people", "progress", "suggestions"]) state[key] = [];
+        state.thumbs = new Map();
+        state.full = new Map();
+        for (const d of document.querySelectorAll("dialog")) d.remove();
         searchBox.value = "";
         adminSearch.value = "";
         singleKeys = null;
@@ -1367,9 +1336,16 @@ function start() {
     }, 0);
   });
 
-  // Signerede billedlinks udløber efter en time.
-  document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && state.session && Date.now() - state.loadedAt > 50 * 60 * 1000) refresh();
+  // Når man vender tilbage til siden: signerede billedlinks udløber efter en time, og
+  // afstemningen kan være lukket eller trukket i mellemtiden.
+  let checkedAt = 0;
+  document.addEventListener("visibilitychange", async () => {
+    if (document.hidden || !state.session || !state.loadedAt) return;
+    if (Date.now() - state.loadedAt > 50 * 60 * 1000) { refresh(); return; }
+    if (Date.now() - Math.max(checkedAt, state.loadedAt) < 30 * 1000) return;
+    checkedAt = Date.now();
+    const { data } = await db.from("portal_state").select("*").single();
+    if (data && state.session && data.phase !== state.phase) { state.filter = null; refresh(); }
   });
 }
 
