@@ -16,10 +16,7 @@ const state = {
   thumbs: new Map(),
   full: new Map(),
   progress: [],
-  view: "main",
-  filter: null,
-  place: null,
-  mode: loadMode(),
+  limit: 60,
   queue: null,
   cursor: null,
   uploadReport: null,
@@ -158,7 +155,6 @@ async function load() {
 
   state.thumbs = await signThumbs(items.map((i) => i.thumb_path));
   state.full = new Map();
-  if (state.place && !items.some((i) => i.place === state.place)) state.place = null;
   if (state.category && !items.some((i) => i.category === state.category)) state.category = null;
   state.loadedAt = Date.now();
 }
@@ -243,22 +239,85 @@ function renderLogin(message) {
 
 // ---------------------------------------------------------------- fælles dele
 
+// ---------------------------------------------------------------- adresser og navigation
+
+// Siderne har adresser (#/kasse/...), så browserens tilbage-knap virker.
+function route() {
+  const parts = location.hash.replace(/^#\/?/, "").split("/").map((p) => {
+    try { return decodeURIComponent(p); } catch { return ""; }
+  });
+  return { page: parts[0] || "hjem", arg: parts[1] || null, sub: parts[2] || null };
+}
+const pathTo = (...parts) => `#/${parts.map(encodeURIComponent).join("/")}`;
+
+// Frem = øverst på den nye side. Tilbage = samme sted, som man forlod.
+const scrolls = new Map();
+let currentHash = location.hash;
+let forward = false;
+function go(...parts) {
+  const target = pathTo(...parts);
+  if (location.hash === target) { render(); window.scrollTo(0, 0); return; }
+  forward = true;
+  location.hash = target;
+}
+if ("scrollRestoration" in history) history.scrollRestoration = "manual";
+document.addEventListener("click", (e) => { if (e.target.closest?.('a[href^="#/"]')) forward = true; });
+window.addEventListener("hashchange", () => {
+  scrolls.set(currentHash, window.scrollY);
+  const y = forward ? 0 : scrolls.get(location.hash) ?? 0;
+  forward = false;
+  currentHash = location.hash;
+  if (!state.session || !state.loadedAt) return;
+  state.queue = null;
+  state.limit = PAGE;
+  hideToast();
+  for (const d of document.querySelectorAll("dialog")) d.remove();
+  render();
+  window.scrollTo(0, y);
+});
+
+const ICONS = {
+  hjem: "M3 7.5 12 3l9 4.5v9L12 21l-9-4.5v-9ZM3 7.5l9 4.5 9-4.5M12 12v9",
+  oensker: "M12 20s-7.5-4.6-7.5-10.2A4.3 4.3 0 0 1 12 7.2a4.3 4.3 0 0 1 7.5 2.6C19.5 15.4 12 20 12 20Z",
+  soeg: "M11 4a7 7 0 1 1 0 14 7 7 0 0 1 0-14Zm5 12 4.5 4.5",
+};
+function icon(name) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(ns, "path");
+  path.setAttribute("d", ICONS[name]);
+  svg.append(path);
+  return svg;
+}
+
 function header() {
-  const go = (view) => () => { state.view = view; render(); window.scrollTo(0, 0); };
-  const switcher = state.me?.is_admin
-    ? h("div", { class: "segments switch", role: "group", "aria-label": "Side" },
-        h("button", { type: "button", text: "Tingene", "aria-pressed": String(state.view !== "admin"), onclick: go("main") }),
-        h("button", { type: "button", text: "Administration", "aria-pressed": String(state.view === "admin"), onclick: go("admin") }))
-    : null;
+  const page = route().page;
+  const tabs = {
+    voting: [["hjem", "Kasser"], ["oensker", "Mine ønsker"], ["soeg", "Søg"]],
+    closed: [["hjem", "Alle ting"], ["oensker", "Mine ønsker"]],
+    drawn: [["hjem", "Alle ting"], ["oensker", "Det har jeg fået"]],
+  }[state.phase];
+  const here = page === "kasse" || page === "naeste" ? "hjem" : page;
+  const nav = h("nav", { class: "tabs", "aria-label": "Sider" }, tabs.map(([p, label]) =>
+    h("a", { href: p === "hjem" ? "#/" : pathTo(p), "aria-current": p === here ? "page" : null },
+      icon(p), h("span", { text: label }))));
   const menu = h("details", { class: "menu" },
-    h("summary", { text: state.me?.display_name ?? "Konto" }),
+    h("summary", { "aria-label": `Konto: ${state.me.display_name}` },
+      h("span", { class: "avatar", text: state.me.display_name.slice(0, 1) }),
+      h("span", { class: "who", text: state.me.display_name })),
     h("div", { class: "menu-pop" },
+      h("p", { class: "small muted", text: `Logget ind som ${state.me.display_name}` }),
       h("button", { type: "button", text: "Skift kodeord", onclick: () => { menu.open = false; openPasswordDialog(); } }),
       h("button", { type: "button", text: "Log ud", onclick: () => db.auth.signOut() })));
   return h("header", { class: "top" },
     h("div", { class: "top-inner" },
-      h("h1", { class: "brand", text: "Arveportal" }),
-      switcher,
+      h("a", { class: "brand", href: "#/", text: "Arveportal" }),
+      nav,
+      state.me.is_admin
+        ? h("a", { class: "admin-link", href: pathTo("admin"), "aria-current": page === "admin" ? "page" : null, text: "Administration" })
+        : null,
       menu));
 }
 
@@ -266,6 +325,17 @@ function header() {
 document.addEventListener("click", (e) => {
   for (const m of document.querySelectorAll("details.menu[open]")) if (!m.contains(e.target)) m.open = false;
 });
+
+// Besked nederst med en fortryd-knap. Bliver stående, til man går videre.
+let toastEl = null;
+function hideToast() { toastEl?.remove(); toastEl = null; }
+function toast(text, action, onAction) {
+  hideToast();
+  toastEl = h("div", { class: "toast", role: "status" },
+    h("span", { text }),
+    h("button", { type: "button", text: action, onclick: () => { hideToast(); onAction(); } }));
+  document.body.append(toastEl);
+}
 
 function photo(item) {
   return h("button", {
@@ -280,16 +350,6 @@ function photo(item) {
 function itemName(item) {
   return [noLabel(item) && !item.title.startsWith("Nr. ") ? noLabel(item) : "", item.title, item.place]
     .filter(Boolean).join(" · ");
-}
-
-function itemHead(item) {
-  const auto = item.item_no != null && item.title === noLabel(item);
-  return [
-    h("h3", { text: item.title }),
-    item.item_no != null || item.place
-      ? h("p", { class: "place small", text: [auto ? "" : noLabel(item), item.place].filter(Boolean).join(" · ") })
-      : null,
-  ];
 }
 
 function openLightbox(item) {
@@ -363,39 +423,168 @@ function segments(options, current, onChange) {
     }));
 }
 
-// Centreret indledning øverst på en side.
-function hero(title, text, ...extra) {
-  return h("section", { class: "hero" },
-    h("h2", { text: title }),
-    text ? h("p", { class: "lead", text }) : null,
-    ...extra);
-}
-
-const firstName = () => (state.me?.display_name ?? "").split(" ")[0];
 
 // ---------------------------------------------------------------- afstemning
 
-// Visningen huskes i browseren; virker storage ikke, er gitteret standard.
-function loadMode() {
-  try { return localStorage.getItem("arv.mode") === "single" ? "single" : "grid"; } catch { return "grid"; }
+const PAGE = 60;
+const lower = (t) => String(t ?? "").toLocaleLowerCase("da");
+const placeOf = (item) => item.place || "Uden sted";
+const placeSort = (a, b) => a.localeCompare(b, "da", { numeric: true });
+// "Lager kasse 09" -> "Kasse 09", "Lager Malerier og billeder" -> "Malerier og billeder"
+const placeLabel = (place) => {
+  const t = place.replace(/^lager\s+/i, "").trim() || place;
+  return t.charAt(0).toLocaleUpperCase("da") + t.slice(1);
+};
+const things = (n) => `${n} ting`;
+
+const undecided = (list = state.items) => {
+  const mine = new Set(state.votes.filter((v) => v.user_id === state.me.id).map((v) => v.item_id));
+  return list.filter((i) => !mine.has(i.id));
+};
+const wishes = () => {
+  const yes = new Set(state.votes.filter((v) => v.user_id === state.me.id && v.interested).map((v) => v.item_id));
+  return state.items.filter((i) => yes.has(i.id));
+};
+function boxes() {
+  const map = new Map();
+  for (const item of state.items) {
+    const key = placeOf(item);
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(item);
+  }
+  return [...map.keys()].sort((a, b) => placeSort(placeLabel(a), placeLabel(b))).map((place) => ({ place, items: map.get(place) }));
 }
-function saveMode(mode) {
-  try { localStorage.setItem("arv.mode", mode); } catch { /* privat vindue o.l. */ }
+// Næste kasse med ting uden svar, først efter den nuværende og ellers forfra.
+function nextBox(place) {
+  const all = boxes();
+  const at = all.findIndex((b) => b.place === place);
+  return [...all.slice(at + 1), ...all.slice(0, Math.max(at, 0))].find((b) => undecided(b.items).length) ?? null;
 }
 
-const placeOf = (item) => item.place || "Uden sted";
+const bar = (value, max, label) => h("progress", { max: String(max || 1), value: String(value), "aria-label": label });
+
+function homeView() {
+  const total = state.items.length;
+  if (!total) return [h("p", { class: "empty", text: "Der er ikke lagt nogen ting ind endnu." })];
+  const left = undecided().length;
+  const done = total - left;
+  const wished = wishes().length;
+  const all = boxes();
+  const open = all.filter((b) => undecided(b.items).length);
+  return [
+    h("section", { class: "start" },
+      h("h1", { text: `Hej ${state.me.display_name}` }),
+      h("p", { class: "lead", text: left === 0
+        ? `Du har svaret på alle ${total} ting og ønsker dig ${wished}. Du kan ændre dine svar, indtil afstemningen lukker.`
+        : done === 0
+          ? `Her er ${total} ting. Sig ja til dem, du gerne vil have, og nej tak til resten.`
+          : `Du har svaret på ${done} af ${total} ting og ønsker dig ${wished}.` }),
+      bar(done, total, "Din fremdrift"),
+      h("div", { class: "actions center" },
+        left
+          ? h("a", { class: "button primary big", href: pathTo("naeste"), text: done ? "Fortsæt, hvor du slap" : "Begynd" })
+          : h("a", { class: "button primary big", href: pathTo("oensker"), text: "Se mine ønsker" })),
+      h("p", { class: "small muted", text: "Ingen kan se dine svar, før afstemningen lukker." })),
+    ...boxList(left ? "Eller vælg en kasse" : null, open),
+    ...boxList("Færdige kasser", all.filter((b) => !open.includes(b))),
+  ];
+}
+
+// Kasser, der mangler svar, står først. De færdige ligger for sig selv nedenunder.
+function boxList(title, list) {
+  if (!list.length) return [];
+  return [
+    title ? h("h2", { class: "section-title", text: title }) : null,
+    h("ul", { class: "boxes" }, list.map(({ place, items }) => {
+      const answered = items.length - undecided(items).length;
+      const finished = answered === items.length;
+      return h("li", {},
+        h("a", { class: "box", href: pathTo("kasse", place) },
+          h("span", { class: `mosaic n${Math.min(3, items.length)}` }, items.slice(0, 3).map((i) =>
+            h("img", { src: state.thumbs.get(i.thumb_path), alt: "", loading: "lazy" }))),
+          h("span", { class: "box-text" },
+            h("strong", { text: placeLabel(place) }),
+            h("span", { class: "small muted", text: finished || !answered ? things(items.length) : `${answered} af ${items.length} besvaret` }),
+            finished ? null : bar(answered, items.length, `Fremdrift i ${placeLabel(place)}`))));
+    })),
+  ];
+}
+
+function boxView(place) {
+  const box = boxes().find((b) => b.place === place);
+  if (!box) return [h("p", { class: "empty" }, "Kassen findes ikke. ", h("a", { href: "#/", text: "Se alle kasser" }))];
+  const status = h("p", { class: "muted" });
+  const finish = h("section", { class: "finish" });
+  const paint = () => {
+    const left = undecided(box.items).length;
+    status.textContent = `${box.items.length - left} af ${box.items.length} besvaret`;
+    const next = nextBox(place);
+    finish.replaceChildren(...[
+      h("h2", { text: left ? `${things(left)} uden svar` : `${placeLabel(place)} er færdig` }),
+      left ? h("p", { class: "muted", text: "Har du fundet dem, du vil have, kan du sige nej tak til dem, du ikke har svaret på." }) : null,
+      h("div", { class: "actions center" },
+        left ? h("button", { type: "button", text: `Nej tak til de ${left}`, onclick: () => declineRest(box.items) }) : null,
+        next
+          ? h("a", { class: left ? "button" : "button primary", href: pathTo("kasse", next.place), text: `Videre til ${placeLabel(next.place)}` })
+          : h("a", { class: "button", href: "#/", text: "Alle kasser" })),
+    ].filter(Boolean));
+  };
+  paint();
+  return [
+    h("a", { class: "back", href: "#/", text: "‹ Alle kasser" }),
+    h("div", { class: "page-head" },
+      h("div", {}, h("h1", { text: placeLabel(place) }), status),
+      h("a", { class: "button", href: pathTo("kasse", place, "en"), text: "Se én ad gangen" })),
+    h("div", { class: "tiles" }, box.items.map((item) => voteCard(item, paint))),
+    finish,
+  ];
+}
+
+// Svarer nej til dem uden svar. Et svar givet på en anden enhed overskrives ikke.
+async function declineRest(list) {
+  const ids = undecided(list).map((i) => i.id);
+  if (!ids.length) return;
+  const mine = (interested) => ids.map((item_id) => ({ item_id, user_id: state.me.id, interested }));
+  state.votes.push(...mine(false));
+  render();
+  try {
+    await must(db.from("votes").upsert(mine(false), { onConflict: "item_id,user_id", ignoreDuplicates: true }));
+  } catch (err) {
+    console.error(err);
+    alert("Dine svar blev ikke gemt. Siden hentes igen.");
+    await refresh();
+    return;
+  }
+  toast(`Nej tak til ${things(ids.length)} er gemt.`, "Fortryd", async () => {
+    try {
+      await must(db.from("votes").delete().eq("user_id", state.me.id).eq("interested", false).in("item_id", ids));
+    } catch (err) { fail(err); }
+    await refresh();
+  });
+}
+
+function wishesView() {
+  const list = wishes();
+  return [
+    h("div", { class: "page-head" }, h("div", {},
+      h("h1", { text: "Mine ønsker" }),
+      h("p", { class: "muted", text: list.length ? `${things(list.length)}, du har sagt ja til. Vil flere have den samme, trækkes der lod.` : "Du har ikke sagt ja til noget endnu." }))),
+    list.length
+      ? h("div", { class: "tiles" }, list.map((item) => voteCard(item, () => {})))
+      : h("div", { class: "actions center" }, h("a", { class: "button primary", href: "#/", text: "Se kasserne" })),
+  ];
+}
 
 // Søgefeltet genbruges på tværs af render(), så det beholder fokus, mens man skriver.
-const lower = (t) => String(t ?? "").toLocaleLowerCase("da");
 let searchTimer = null;
 const searchBox = h("input", {
   type: "search",
   class: "search",
-  placeholder: "Søg, fx lysestage",
+  placeholder: "Søg, fx lysestage eller 364",
   "aria-label": "Søg i tingene",
   oninput: () => {
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => { state.search = searchBox.value; state.queue = null; render(); }, 250);
+    searchTimer = setTimeout(() => { state.search = searchBox.value; state.limit = PAGE; render(); }, 250);
   },
 });
 
@@ -407,146 +596,69 @@ function matches(item) {
   return words.every((w) => hay.includes(w));
 }
 
-function categorySelect() {
+// Søgefelt, slags og en liste, der vises i bidder.
+function searchable(list, card) {
   const counts = new Map();
-  for (const item of state.items) if (item.category) counts.set(item.category, (counts.get(item.category) ?? 0) + 1);
-  if (!counts.size) return null;
-  return h("select", {
-    class: "place-filter",
-    "aria-label": "Filtrér efter slags",
-    onchange: (e) => { state.category = e.target.value || null; state.queue = null; render(); },
-  },
-    h("option", { value: "", text: "Alle slags" }),
-    CATEGORIES.filter((c) => counts.has(c))
-      .map((c) => h("option", { value: c, text: `${c} (${counts.get(c)})`, selected: c === state.category })));
-}
-const placeSort = (a, b) => a.localeCompare(b, "da", { numeric: true });
-
-function votingView() {
-  const total = state.items.length;
-  if (!total) {
-    return [h("p", { class: "empty", text: "Der er ikke lagt nogen ting ind endnu." })];
-  }
-
-  const filter = ["all", "yes"].includes(state.filter) ? state.filter : "open";
-  const undecided = () => state.items.filter((i) => !myVote(i.id));
-  const mineYes = () => state.items.filter((i) => myVote(i.id)?.interested === true);
-  const byPlace = (list) => list.filter((i) => (!state.place || i.place === state.place) && matches(i));
-  const pick = () => byPlace(filter === "all" ? state.items : filter === "yes" ? mineYes() : undecided());
-  const shown = pick();
-
-  const counts = new Map();
-  for (const item of state.items) if (item.place) counts.set(item.place, (counts.get(item.place) ?? 0) + 1);
-  const places = [...counts.keys()].sort(placeSort);
-  const placeSelect = places.length > 1
-    ? h("select", {
-        class: "place-filter",
-        "aria-label": "Filtrér efter sted",
-        onchange: (e) => { state.place = e.target.value || null; state.queue = null; render(); },
-      },
-        h("option", { value: "", text: `Alle steder (${total})` }),
-        places.map((p) => h("option", { value: p, text: `${p} (${counts.get(p)})`, selected: p === state.place })))
-    : null;
-
-  const count = h("span", { class: "count" });
-  const meter = h("progress", { max: String(total), "aria-label": "Fremdrift" });
-  const seg = () => segments(
-    [["open", `Mangler (${undecided().length})`], ["yes", `Mine ja (${mineYes().length})`], ["all", `Alle (${total})`]],
-    filter,
-    (value) => { state.filter = value; state.queue = null; render(); });
-  const segHolder = h("div", {}, seg());
-  const modeSeg = h("div", { class: "segments mode", role: "group", "aria-label": "Visning" },
-    [["grid", "Gitter"], ["single", "Én ad gangen"]].map(([value, label]) => h("button", {
-      type: "button",
-      "aria-pressed": String(state.mode === value),
-      text: label,
-      onclick: () => { state.mode = value; saveMode(value); state.queue = null; render(); window.scrollTo(0, 0); },
-    })));
-
-  // Overskrift pr. kasse med "x af y besvaret", opdateres ved hver stemme.
-  const placeCounters = new Map();
-  const answeredIn = (place) => {
-    const inPlace = state.items.filter((i) => placeOf(i) === place);
-    return `${inPlace.filter((i) => myVote(i.id)).length} af ${inPlace.length} besvaret`;
-  };
-
-  const updateBar = () => {
-    const done = total - undecided().length;
-    count.textContent = `${done} af ${total} gennemgået`;
-    meter.value = done;
-    segHolder.replaceChildren(seg());
-    for (const [place, el] of placeCounters) el.textContent = answeredIn(place);
-  };
-  updateBar();
-
-  const intro = hero(`Hej ${firstName()}`,
-    "Markér for hver ting, om du er interesseret. Ingen kan se dine valg, før afstemningen lukker, og du kan ændre dem indtil da.",
-    h("div", { class: "progress-line" }, meter, count));
-  const bar = h("div", { class: "toolbar" },
-    h("div", { class: "toolbar-row center" }, segHolder),
-    h("div", { class: "toolbar-row" }, searchBox),
-    h("div", { class: "toolbar-row" }, placeSelect, categorySelect(), modeSeg));
-
-  const emptyText = state.search.trim() || state.category
-    ? "Ingen ting passer til søgningen eller det valgte filter."
-    : filter === "yes"
-    ? "Du har ikke sagt ja til noget her endnu."
-    : state.place
-      ? "Ingen ting at vise her. Prøv Alle eller et andet sted."
-      : "Du har taget stilling til alle tingene. Du kan stadig ændre dine valg under Alle.";
-
-  if (state.mode === "single") return [intro, bar, singleView(shown, updateBar, emptyText)];
-
-  if (!shown.length) return [intro, bar, h("p", { class: "empty", text: emptyText })];
-
-  // Grupperet efter kasse; tingene er allerede sorteret efter nummer.
-  const groups = new Map();
-  for (const item of shown) {
-    const key = placeOf(item);
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(item);
-  }
-  const sections = [...groups.keys()].sort(placeSort).map((place) => {
-    const counter = h("span", { class: "small muted" });
-    placeCounters.set(place, counter);
-    return h("section", { class: "group" },
-      h("div", { class: "group-head" }, h("h2", { text: place }), counter),
-      h("div", { class: "grid" }, groups.get(place).map((item) => voteCard(item, updateBar))));
-  });
-  updateBar();
-  return [intro, bar, ...sections];
+  for (const item of list) if (item.category) counts.set(item.category, (counts.get(item.category) ?? 0) + 1);
+  const found = list.filter(matches);
+  const limit = state.limit ?? PAGE;
+  return [
+    h("div", { class: "finder" },
+      searchBox,
+      counts.size
+        ? h("select", { "aria-label": "Slags", onchange: (e) => { state.category = e.target.value || null; state.limit = PAGE; render(); } },
+            h("option", { value: "", text: "Alle slags" }),
+            CATEGORIES.filter((c) => counts.has(c)).map((c) => h("option", { value: c, text: `${c} (${counts.get(c)})`, selected: c === state.category })))
+        : null),
+    h("p", { class: "small muted", role: "status", text: found.length === list.length ? things(list.length) : `${found.length} af ${things(list.length)}` }),
+    found.length
+      ? h("div", { class: "tiles" }, found.slice(0, limit).map(card))
+      : h("p", { class: "empty", text: "Ingen ting passer til søgningen. Prøv et andet ord, eller vælg Alle slags." }),
+    found.length > limit
+      ? h("div", { class: "actions center" }, h("button", { type: "button", text: `Vis flere (${found.length - limit} til)`, onclick: () => { state.limit = limit + 120; const y = window.scrollY; render(); window.scrollTo(0, y); } }))
+      : null,
+  ];
 }
 
-// Én ting ad gangen. Rækkefølgen fastlåses, når visningen åbnes, så en stemme ikke flytter
-// rundt på den (ellers forsvinder tingen under "Mangler", og "Forrige" virker ikke).
+const searchView = () => [
+  h("div", { class: "page-head" }, h("h1", { text: "Søg i alle ting" })),
+  ...searchable(state.items, (item) => voteCard(item, () => {})),
+];
+
 let singleKeys = null;
 document.addEventListener("keydown", (e) => {
   if (!singleKeys || e.target.closest?.("input, select, textarea, dialog")) return;
   singleKeys(e);
 });
 
-function singleView(shown, afterVote, emptyText) {
-  if (!state.queue) state.queue = shown.map((i) => i.id);
+// Én ting ad gangen. Rækkefølgen fastlåses, når visningen åbnes, så et svar ikke flytter rundt på den.
+function singleView(place) {
+  const source = place ? boxes().find((b) => b.place === place)?.items ?? [] : boxes().flatMap((b) => b.items);
+  if (!state.queue) {
+    state.queue = (place ? source : undecided(source)).map((i) => i.id);
+    const first = place ? undecided(source)[0]?.id : null;
+    if (first) state.cursor = first;
+  }
   const queue = state.queue.map((id) => state.items.find((i) => i.id === id)).filter(Boolean);
-  if (!queue.length) { singleKeys = null; return h("p", { class: "empty", text: emptyText }); }
-
+  const backTo = place ? pathTo("kasse", place) : "#/";
   let pos = Math.max(0, queue.findIndex((i) => i.id === state.cursor));
-  if (pos >= queue.length) pos = queue.length - 1;
-
   const holder = h("div", { class: "single" });
+
   const show = (index) => {
     pos = index;
     if (pos >= queue.length) {
       state.cursor = null;
       singleKeys = null;
-      holder.replaceChildren(h("div", { class: "empty" },
-        h("p", { text: "Du er igennem listen." }),
-        h("button", { text: "Start forfra", onclick: () => { state.queue = null; state.cursor = null; render(); } })));
+      const next = nextBox(place);
+      holder.replaceChildren(h("section", { class: "finish" },
+        h("h1", { text: place ? `Du er igennem ${placeLabel(place)}` : "Du er igennem alle ting" }),
+        h("div", { class: "actions center" },
+          place && next ? h("a", { class: "button primary", href: pathTo("kasse", next.place, "en"), text: `Videre til ${placeLabel(next.place)}` }) : null,
+          h("a", { class: "button", href: "#/", text: "Alle kasser" }))));
       return;
     }
     const item = queue[pos];
     state.cursor = item.id;
-
     const img = h("img", { src: state.thumbs.get(item.thumb_path), alt: itemName(item), class: "loading" });
     fullUrl(item).then((url) => {
       if (state.cursor !== item.id) return;
@@ -556,14 +668,14 @@ function singleView(shown, afterVote, emptyText) {
     const next = queue[pos + 1];
     if (next) fullUrl(next).then((url) => { new Image().src = url; }).catch(() => {});
 
-    const card = voteCard(item, () => {
-      afterVote();
-      setTimeout(() => { if (state.cursor === item.id) show(pos + 1); }, 350);
-    }, { bigImage: img });
+    const buttons = voteButtons(item, () => {
+      setTimeout(() => { if (state.cursor === item.id && holder.isConnected) show(pos + 1); }, 350);
+    }, ["Nej tak", "Ja, gerne"]);
+    const frame = h("button", { class: "photo", type: "button", "aria-label": `Vis ${itemName(item)} større`, onclick: () => openLightbox(item) }, img);
 
     let touchX = null;
-    card.addEventListener("touchstart", (e) => { touchX = e.touches[0].clientX; }, { passive: true });
-    card.addEventListener("touchend", (e) => {
+    frame.addEventListener("touchstart", (e) => { touchX = e.touches.length === 1 ? e.touches[0].clientX : null; }, { passive: true });
+    frame.addEventListener("touchend", (e) => {
       if (touchX == null) return;
       const dx = e.changedTouches[0].clientX - touchX;
       touchX = null;
@@ -573,27 +685,40 @@ function singleView(shown, afterVote, emptyText) {
 
     holder.replaceChildren(
       h("div", { class: "single-nav" },
-        h("button", { type: "button", text: "← Forrige", disabled: pos === 0, onclick: () => show(pos - 1) }),
-        h("span", { class: "small muted", text: `${pos + 1} af ${queue.length}` }),
-        h("button", { type: "button", text: "Næste →", disabled: pos >= queue.length - 1, onclick: () => show(pos + 1) })),
-      card);
-    if (holder.isConnected) holder.scrollIntoView({ block: "start" });
+        h("a", { class: "back", href: backTo, text: place ? `‹ ${placeLabel(place)}` : "‹ Alle kasser" }),
+        h("span", { class: "small muted", text: place ? `${pos + 1} af ${queue.length}` : `${queue.length - pos} tilbage` }),
+        h("span", { class: "steps" },
+          h("button", { type: "button", text: "‹", "aria-label": "Forrige ting", disabled: pos === 0, onclick: () => show(pos - 1) }),
+          h("button", { type: "button", text: "›", "aria-label": "Næste ting", disabled: pos >= queue.length - 1, onclick: () => show(pos + 1) }))),
+      frame,
+      h("div", { class: "single-text" },
+        h("h1", { text: item.title }),
+        h("p", { class: "small muted", text: [item.title === noLabel(item) ? "" : noLabel(item), placeLabel(placeOf(item))].filter(Boolean).join(" · ") }),
+        item.description ? h("p", { text: item.description }) : null),
+      h("div", { class: "answer" }, buttons));
+    if (holder.isConnected) window.scrollTo(0, 0);
   };
   singleKeys = (e) => {
     if (e.key === "ArrowRight" && pos < queue.length - 1) show(pos + 1);
     else if (e.key === "ArrowLeft" && pos > 0) show(pos - 1);
   };
+  if (!queue.length) {
+    singleKeys = null;
+    return [h("p", { class: "empty" }, "Du har svaret på alle ting. ", h("a", { href: pathTo("oensker"), text: "Se mine ønsker" }))];
+  }
   show(pos);
-  return holder;
+  return [holder];
 }
 
-function voteCard(item, afterVote, { bigImage } = {}) {
-  const yes = h("button", { class: "yes", type: "button", text: "Interesseret" });
-  const no = h("button", { class: "no", type: "button", text: "Ikke interesseret" });
+function voteButtons(item, afterVote, [noText, yesText]) {
+  const no = h("button", { class: "no", type: "button", text: noText, "aria-label": `Nej tak til ${itemName(item)}` });
+  const yes = h("button", { class: "yes", type: "button", text: yesText, "aria-label": `Ja til ${itemName(item)}` });
+  const group = h("div", { class: "choices" }, no, yes);
   const paint = () => {
     const vote = myVote(item.id);
     yes.setAttribute("aria-pressed", String(vote?.interested === true));
     no.setAttribute("aria-pressed", String(vote?.interested === false));
+    group.dataset.vote = vote ? (vote.interested ? "yes" : "no") : "";
   };
   const cast = async (interested) => {
     const previous = myVote(item.id);
@@ -608,7 +733,7 @@ function voteCard(item, afterVote, { bigImage } = {}) {
         { onConflict: "item_id,user_id" }));
     } catch (err) {
       // Typisk at afstemningen er lukket imens, og så skal siden vise det.
-      alert("Dit valg blev ikke gemt. Siden hentes igen.");
+      alert("Dit svar blev ikke gemt. Siden hentes igen.");
       console.error(err);
       await refresh();
       return;
@@ -618,16 +743,19 @@ function voteCard(item, afterVote, { bigImage } = {}) {
   yes.addEventListener("click", () => cast(true));
   no.addEventListener("click", () => cast(false));
   paint();
-
-  return h("article", { class: bigImage ? "card big" : "card" },
-    bigImage
-      ? h("button", { class: "photo", type: "button", "aria-label": `Vis ${itemName(item)} større`, onclick: () => openLightbox(item) }, bigImage)
-      : photo(item),
-    h("div", { class: "body" },
-      itemHead(item),
-      item.description ? h("p", { class: "muted small", text: item.description }) : null,
-      h("div", { class: "choices" }, yes, no)));
+  return group;
 }
+
+function tile(item, ...extra) {
+  return h("article", { class: "tile-card" },
+    photo(item),
+    h("div", { class: "tile-text" },
+      h("h3", { text: item.title }),
+      item.title === noLabel(item) ? null : h("p", { class: "small muted", text: noLabel(item) })),
+    ...extra);
+}
+
+const voteCard = (item, afterVote) => tile(item, voteButtons(item, afterVote, ["Nej", "Ja"]));
 
 // ---------------------------------------------------------------- lukket og resultat
 
@@ -638,20 +766,16 @@ function interestedNames(itemId) {
     .sort((a, b) => a.localeCompare(b, "da"));
 }
 
-function closedView() {
+function closedView(onlyMine) {
+  const card = (item) => {
+    const names = interestedNames(item.id);
+    return tile(item, h("p", { class: names.length ? "outcome" : "outcome muted", text: names.length ? joinDa(names) : "Ingen vil have den" }));
+  };
   return [
-    hero("Afstemningen er lukket",
-      "Her kan alle se, hvem der er interesseret i hvad. Lodtrækningen er ikke kørt endnu."),
-    state.items.length
-      ? h("div", { class: "grid" }, state.items.map((item) => {
-          const names = interestedNames(item.id);
-          return h("article", { class: "card" },
-            photo(item),
-            h("div", { class: "body" },
-              itemHead(item),
-              h("p", { class: "small", text: names.length ? `Interesserede: ${joinDa(names)}` : "Ingen interesserede" })));
-        }))
-      : h("p", { class: "empty", text: "Der er ingen ting." }),
+    h("div", { class: "page-head" }, h("div", {},
+      h("h1", { text: onlyMine ? "Mine ønsker" : "Afstemningen er lukket" }),
+      h("p", { class: "muted", text: "Under hver ting står, hvem der gerne vil have den. Der er ikke trukket lod endnu." }))),
+    ...searchable(onlyMine ? wishes() : state.items, card),
   ];
 }
 
@@ -662,28 +786,22 @@ function resultLine(result) {
   return `Trukket lod mellem ${joinDa(names)}`;
 }
 
-function drawnView() {
-  const filter = state.filter === "mine" ? "mine" : "all";
-  const resultFor = (id) => state.results.find((r) => r.item_id === id);
-  const mine = state.items.filter((i) => resultFor(i.id)?.winner_id === state.me.id);
-  const shown = filter === "mine" ? mine : state.items;
-
+function drawnView(onlyMine) {
+  const results = new Map(state.results.map((r) => [r.item_id, r]));
+  const mine = state.items.filter((i) => results.get(i.id)?.winner_id === state.me.id);
+  const card = (item) => {
+    const r = results.get(item.id);
+    return tile(item, h("div", { class: "outcome" },
+      h("strong", { class: r?.winner_id === state.me.id ? "you" : "", text: r?.winner_id ? nameOf(r.winner_id) : "Ingen modtager" }),
+      r ? h("span", { class: "small muted", text: resultLine(r) }) : null));
+  };
   return [
-    hero("Lodtrækningen er kørt", "Resultatet er endeligt. Under Mine kan du se, hvad du har fået."),
-    h("div", { class: "toolbar-row center spaced" },
-      segments([["all", `Alle (${state.items.length})`], ["mine", `Mine (${mine.length})`]], filter,
-        (value) => { state.filter = value; render(); })),
-    shown.length
-      ? h("div", { class: "grid" }, shown.map((item) => {
-          const result = resultFor(item.id);
-          return h("article", { class: "card" },
-            photo(item),
-            h("div", { class: "body" },
-              itemHead(item),
-              h("p", { class: "winner", text: result?.winner_id ? nameOf(result.winner_id) : "Ingen modtager" }),
-              result ? h("p", { class: "muted small", text: resultLine(result) }) : null));
-        }))
-      : h("p", { class: "empty", text: "Du har ikke fået nogen af tingene." }),
+    h("div", { class: "page-head" }, h("div", {},
+      h("h1", { text: onlyMine ? "Det har du fået" : "Der er trukket lod" }),
+      h("p", { class: "muted", text: onlyMine
+        ? (mine.length ? `${things(mine.length)} er dine.` : "Du har ikke fået nogen af tingene.")
+        : `Resultatet er endeligt. Du har fået ${things(mine.length)}.` }))),
+    ...(onlyMine && !mine.length ? [] : searchable(onlyMine ? mine : state.items, card)),
   ];
 }
 
@@ -894,7 +1012,6 @@ function phaseSection() {
   const act = (fn) => async () => {
     try {
       await must(db.rpc(fn));
-      state.filter = null;
       await refresh();
     } catch (err) {
       fail(err);
@@ -952,7 +1069,7 @@ function suggestionTile() {
     h("div", {},
       h("h2", { text: `${pending} navneforslag venter` }),
       h("p", { class: "muted", text: "En AI har foreslået navne og beskrivelser ud fra fotoene. Arvingerne ser dem først, når du har godkendt dem." })),
-    h("button", { class: "primary", text: "Gennemse forslag", onclick: () => { state.adminTab = "forslag"; render(); window.scrollTo(0, 0); } }));
+    h("button", { class: "primary", text: "Gennemse forslag", onclick: () => go("admin", "forslag") }));
 }
 
 // Listen over ting, med søgning og en Ret-knap pr. ting.
@@ -1050,7 +1167,7 @@ function textFields(values) {
   description.value = values.description ?? "";
   // Højden kan først måles, når felterne er sat ind på siden.
   requestAnimationFrame(() => { grow(title); grow(description); });
-  const category = h("select", { class: "place-filter", "aria-label": "Slags" },
+  const category = h("select", { "aria-label": "Slags" },
     h("option", { value: "", text: "Ingen" }),
     CATEGORIES.map((c) => h("option", { value: c, text: c, selected: c === values.category })));
   return {
@@ -1261,18 +1378,18 @@ function adminView() {
   if (state.suggestions.length) tabs.push(["forslag", "Forslag"]);
   tabs.push(["ting", "Ting"]);
   if (state.phase === "voting") tabs.push(["tilfoej", "Tilføj"]);
-  if (!tabs.some(([v]) => v === state.adminTab)) state.adminTab = "overblik";
+  state.adminTab = tabs.some(([v]) => v === route().arg) ? route().arg : "overblik";
   const nav = () => h("div", { class: "toolbar-row center spaced" }, segments(tabs,
     state.adminTab,
-    (v) => { state.adminTab = v; render(); window.scrollTo(0, 0); }));
+    (v) => go("admin", v)));
 
-  if (state.adminTab === "forslag") return [hero("Administration"), ...suggestionsView(nav)];
+  if (state.adminTab === "forslag") return [h("h1", { class: "admin-title", text: "Administration" }), ...suggestionsView(nav)];
   const body = {
     overblik: () => [phaseSection(), suggestionTile(), progressSection()],
     ting: () => [itemsSection()],
     tilfoej: () => [uploadSection()],
   }[state.adminTab]();
-  return [hero("Administration"), nav(), ...body];
+  return [h("h1", { class: "admin-title", text: "Administration" }), nav(), ...body];
 }
 
 // ---------------------------------------------------------------- opstart
@@ -1288,11 +1405,19 @@ function render() {
     return;
   }
   let content;
-  if (state.view === "admin" && state.me.is_admin) content = adminView();
-  else if (state.phase === "voting") content = votingView();
-  else if (state.phase === "closed") content = closedView();
-  else content = drawnView();
-  root.replaceChildren(header(), h("main", {}, content));
+  const { page, arg, sub } = route();
+  const onlyMine = page === "oensker";
+  if (page === "admin" && state.me.is_admin) content = adminView();
+  else if (state.phase === "closed") content = closedView(onlyMine);
+  else if (state.phase === "drawn") content = drawnView(onlyMine);
+  else if (page === "naeste") content = singleView(null);
+  else if (page === "kasse" && arg) content = sub === "en" ? singleView(arg) : boxView(arg);
+  else if (onlyMine) content = wishesView();
+  else if (page === "soeg") content = searchView();
+  else content = homeView();
+  const focus = state.phase === "voting" && (page === "naeste" || sub === "en");
+  root.replaceChildren(header(), h("main", { class: focus ? "focus" : page === "admin" ? "admin" : "" }, content.flat().filter(Boolean)));
+  document.body.classList.toggle("is-focus", focus);
   if (focused?.isConnected) focused.focus();
 }
 
@@ -1310,13 +1435,13 @@ function start() {
       state.session = session;
       if (!session) {
         state.me = null;
-        state.view = "main";
-        state.filter = null;
         state.queue = null;
         state.cursor = null;
         state.search = "";
         state.category = null;
-        state.place = null;
+        hideToast();
+        document.body.classList.remove("is-focus");
+        state.loadedAt = 0;
         state.adminTab = "overblik";
         state.sugQueue = null;
         state.sugCursor = null;
@@ -1345,7 +1470,7 @@ function start() {
     if (Date.now() - Math.max(checkedAt, state.loadedAt) < 30 * 1000) return;
     checkedAt = Date.now();
     const { data } = await db.from("portal_state").select("*").single();
-    if (data && state.session && data.phase !== state.phase) { state.filter = null; refresh(); }
+    if (data && state.session && data.phase !== state.phase) refresh();
   });
 }
 
