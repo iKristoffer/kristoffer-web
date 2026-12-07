@@ -16,6 +16,7 @@ const state = {
   thumbs: new Map(),
   full: new Map(),
   progress: [],
+  activity: [],
   limit: 60,
   queue: null,
   cursor: null,
@@ -148,6 +149,10 @@ async function load() {
   state.phase = portal.phase;
   state.progress = progress;
   state.me = people.find((p) => p.id === state.session.user.id) ?? null;
+  // Aktivitet er kun for admin. Kan den ikke hentes, vises fremdriften uden.
+  state.activity = state.me?.is_admin
+    ? await must(db.rpc("admin_activity")).catch((err) => { console.warn(err); return []; })
+    : [];
   // AI-forslag kan kun admin se. Mangler tabellen (skemaet ikke opdateret), er listen tom.
   state.suggestions = state.me?.is_admin
     ? await fetchAll("suggestions", [["item_id", {}]]).catch((err) => { console.warn(err); return []; })
@@ -995,16 +1000,72 @@ function uploadSection() {
 }
 
 // Hvor langt hver person er, som små fremdriftsbjælker.
+// "i dag", "i går", "for 4 dage siden" eller en dato.
+function dayText(iso) {
+  const midnight = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  const then = new Date(iso);
+  const days = Math.round((midnight(new Date()) - midnight(then)) / 864e5);
+  if (days <= 0) return "i dag";
+  if (days === 1) return "i går";
+  if (days < 14) return `for ${days} dage siden`;
+  return then.toLocaleDateString("da-DK", { day: "numeric", month: "long" });
+}
+
+const stats = (list) => h("dl", { class: "stats" }, list.map(([value, label]) =>
+  h("div", {}, h("dt", { text: label }), h("dd", { text: String(value) }))));
+
+// Under afstemningen kun fremdrift og aktivitet, aldrig hvad der er svaret.
 function progressSection() {
+  const activity = new Map(state.activity.map((a) => [a.user_id, a]));
+  const known = activity.size > 0;
+  const isDone = (p) => p.total > 0 && p.voted >= p.total;
+  const people = state.progress.map((p) => ({ ...p, ...activity.get(p.user_id) }));
+  // Dem, der mangler mest, står øverst.
+  if (state.phase === "voting") people.sort((a, b) => a.voted - b.voted || a.display_name.localeCompare(b.display_name, "da"));
+  const all = people.length;
+  const note = (p) => {
+    if (!known) return null;
+    if (!p.last_active) return "Har ikke logget ind endnu";
+    const week = state.phase === "voting" && p.answers_week && !isDone(p) ? `, ${p.answers_week} svar den seneste uge` : "";
+    return `Sidst aktiv ${dayText(p.last_active)}${week}`;
+  };
   return h("section", { class: "panel" },
     h("h2", { text: "Hvor langt er familien?" }),
-    h("ul", { class: "people" }, state.progress.map((p) => {
-      const done = p.total > 0 && p.voted >= p.total;
-      return h("li", {},
-        h("span", { class: "person", text: p.display_name }),
+    stats([
+      known ? [`${people.filter((p) => p.last_active).length} af ${all}`, "har logget ind"] : null,
+      [`${people.filter((p) => p.voted > 0).length} af ${all}`, "er gået i gang"],
+      [`${people.filter(isDone).length} af ${all}`, "er færdige"],
+    ].filter(Boolean)),
+    h("ul", { class: "people" }, people.map((p) =>
+      h("li", {},
+        h("span", { class: "person" }, p.display_name, note(p) ? h("span", { class: "seen", text: note(p) }) : null),
         h("progress", { max: String(p.total || 1), value: String(p.voted), "aria-label": `${p.display_name}s fremdrift` }),
-        h("span", { class: done ? "tally done" : "tally", text: done ? "Færdig" : `${p.voted} af ${p.total}` }));
-    })));
+        h("span", { class: isDone(p) ? "tally done" : "tally", text: isDone(p) ? "Færdig" : `${p.voted} af ${p.total}` })))),
+    state.phase === "voting" ? h("p", { class: "small muted center people-note", text: "Du kan se, hvor langt folk er, men ikke hvad de har svaret." }) : null);
+}
+
+// Efter lukning er alle svar synlige for alle, så her må der tælles på dem.
+function outcomeSection() {
+  if (state.phase === "voting") return null;
+  const wanted = new Map(state.items.map((i) => [i.id, 0]));
+  for (const v of state.votes) if (v.interested) wanted.set(v.item_id, (wanted.get(v.item_id) ?? 0) + 1);
+  const counts = [...wanted.values()];
+  const drawn = state.phase === "drawn";
+  const rows = state.people.map((p) => ({
+    name: p.display_name,
+    wishes: state.votes.filter((v) => v.user_id === p.id && v.interested).length,
+    got: state.results.filter((r) => r.winner_id === p.id).length,
+  })).sort((a, b) => a.name.localeCompare(b.name, "da"));
+  return h("section", { class: "panel" },
+    h("h2", { text: drawn ? "Sådan blev tingene fordelt" : "Det ønsker familien sig" }),
+    stats([
+      [counts.filter((n) => n > 1).length, "ting vil flere have"],
+      [counts.filter((n) => n === 1).length, "ting vil én have"],
+      [counts.filter((n) => n === 0).length, "ting vil ingen have"],
+    ]),
+    h("ul", { class: "people plain" }, rows.map((r) => h("li", {},
+      h("span", { class: "person", text: r.name }),
+      h("span", { class: "tally", text: drawn ? `Fik ${r.got} af ${r.wishes} ønsker` : `${r.wishes} ønsker` })))));
 }
 
 // Trinene i forløbet, og det næste, administratoren skal gøre.
@@ -1385,7 +1446,7 @@ function adminView() {
 
   if (state.adminTab === "forslag") return [h("h1", { class: "admin-title", text: "Administration" }), ...suggestionsView(nav)];
   const body = {
-    overblik: () => [phaseSection(), suggestionTile(), progressSection()],
+    overblik: () => [phaseSection(), outcomeSection(), suggestionTile(), progressSection()],
     ting: () => [itemsSection()],
     tilfoej: () => [uploadSection()],
   }[state.adminTab]();
@@ -1447,7 +1508,7 @@ function start() {
         state.sugCursor = null;
         state.uploadReport = null;
         // Billeder og valg fra den forrige person må ikke blive liggende på en delt computer.
-        for (const key of ["items", "votes", "results", "people", "progress", "suggestions"]) state[key] = [];
+        for (const key of ["items", "votes", "results", "people", "progress", "activity", "suggestions"]) state[key] = [];
         state.thumbs = new Map();
         state.full = new Map();
         for (const d of document.querySelectorAll("dialog")) d.remove();
