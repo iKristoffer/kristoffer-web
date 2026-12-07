@@ -92,7 +92,11 @@ async function must(promise) {
 function explain(err) {
   const msg = err?.message || String(err);
   if (/invalid login/i.test(msg)) return "Forkert brugernavn eller kodeord.";
-  if (/failed to fetch|network/i.test(msg)) return "Kunne ikke få forbindelse. Prøv igen om lidt.";
+  if (/should be different/i.test(msg)) return "Det nye kodeord skal være et andet end det gamle.";
+  if (/weak|password should/i.test(msg)) return "Kodeordet er for svagt. Prøv et længere.";
+  if (/rate limit|too many/i.test(msg)) return "Der er prøvet for mange gange. Vent lidt, og prøv igen.";
+  if (/jwt|session|refresh token/i.test(msg)) return "Du er blevet logget ud. Genindlæs siden, og log ind igen.";
+  if (/failed to fetch|load failed|network/i.test(msg)) return "Kunne ikke få forbindelse. Prøv igen om lidt.";
   return msg;
 }
 
@@ -115,10 +119,11 @@ async function fetchAll(table, orders) {
   }
 }
 
+// Et døgn, så en side, der står åben hele dagen, ikke ender med knækkede billeder.
 async function signThumbs(paths) {
   const map = new Map();
   for (let i = 0; i < paths.length; i += 200) {
-    const signed = await must(db.storage.from("items").createSignedUrls(paths.slice(i, i + 200), 3600));
+    const signed = await must(db.storage.from("items").createSignedUrls(paths.slice(i, i + 200), 86400));
     for (const s of signed) if (s.signedUrl) map.set(s.path, s.signedUrl);
   }
   return map;
@@ -1109,7 +1114,7 @@ function phaseSection() {
       class: "primary big",
       text: "Luk afstemningen",
       onclick: () => {
-        const warn = missing.length ? `${joinDa(missing.map((p) => p.display_name))} er ikke færdig. Ting uden svar tæller som "ikke interesseret".\n\n` : "";
+        const warn = missing.length ? `${joinDa(missing.map((p) => p.display_name))} er ikke ${missing.length > 1 ? "færdige" : "færdig"}. Ting uden svar tæller som "ikke interesseret".\n\n` : "";
         if (confirm(`${warn}Luk afstemningen? Alle kan derefter se, hvem der er interesseret i hvad.`)) act("close_voting")();
       },
     })];
@@ -1185,7 +1190,7 @@ function itemsSection() {
 }
 
 async function deleteItem(item) {
-  if (!confirm(`Slet "${itemName(item)}" helt? Valg på den forsvinder også. Det kan ikke fortrydes.`)) return false;
+  if (!confirm(`Slet "${itemName(item)}" helt? Svarene på den forsvinder også. Det kan ikke fortrydes, og det kommer til at stå i loggen.`)) return false;
   await must(db.from("items").delete().eq("id", item.id));
   await must(db.storage.from("items").remove([item.image_path, item.thumb_path]));
   await refresh();
@@ -1596,6 +1601,7 @@ function logText(e) {
     restore_votes: `hentede ${e.amount} svar tilbage for ${who}`,
     set_password: `gav ${who} et nyt kodeord`,
     sign_out: `loggede ${who} ud overalt`,
+    delete_item: `slettede tingen “${who}”`,
   }[e.action] ?? e.action;
 }
 
@@ -1715,12 +1721,13 @@ function start() {
     }, 0);
   });
 
-  // Når man vender tilbage til siden: signerede billedlinks udløber efter en time, og
-  // afstemningen kan være lukket eller trukket i mellemtiden.
+  // Når man vender tilbage til siden, kan der være svaret fra en anden enhed, og afstemningen
+  // kan være lukket eller trukket. Er man midt i at skrive, hentes der ikke igen, så teksten bliver.
   let checkedAt = 0;
   document.addEventListener("visibilitychange", async () => {
     if (document.hidden || !state.session || !state.loadedAt) return;
-    if (Date.now() - state.loadedAt > 50 * 60 * 1000) { refresh(); return; }
+    const typing = document.activeElement?.closest?.("input, textarea");
+    if (!typing && Date.now() - state.loadedAt > 50 * 60 * 1000) { refresh(); return; }
     if (Date.now() - Math.max(checkedAt, state.loadedAt) < 30 * 1000) return;
     checkedAt = Date.now();
     const { data } = await db.from("portal_state").select("*").single();
