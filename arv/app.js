@@ -17,6 +17,7 @@ const state = {
   full: new Map(),
   progress: [],
   activity: [],
+  log: [],
   limit: 60,
   queue: null,
   cursor: null,
@@ -149,6 +150,8 @@ async function load() {
   state.phase = portal.phase;
   state.progress = progress;
   state.me = people.find((p) => p.id === state.session.user.id) ?? null;
+  // Loggen kan alle se. Mangler tabellen, er den tom.
+  state.log = await fetchAll("admin_log", [["id", { ascending: false }]]).catch((err) => { console.warn(err); return []; });
   // Aktivitet er kun for admin. Kan den ikke hentes, vises fremdriften uden.
   state.activity = state.me?.is_admin
     ? await must(db.rpc("admin_activity")).catch((err) => { console.warn(err); return []; })
@@ -314,6 +317,7 @@ function header() {
       h("span", { class: "who", text: state.me.display_name })),
     h("div", { class: "menu-pop" },
       h("p", { class: "small muted", text: `Logget ind som ${state.me.display_name}` }),
+      h("button", { type: "button", text: "Se loggen", onclick: () => { menu.open = false; go("log"); } }),
       h("button", { type: "button", text: "Skift kodeord", onclick: () => { menu.open = false; openPasswordDialog(); } }),
       h("button", { type: "button", text: "Log ud", onclick: () => db.auth.signOut() })));
   return h("header", { class: "top" },
@@ -771,6 +775,14 @@ function interestedNames(itemId) {
     .sort((a, b) => a.localeCompare(b, "da"));
 }
 
+// Er en lodtrækning fortrudt, skal alle kunne se det og hvorfor.
+function undoneNote() {
+  const last = state.log.find((e) => e.action === "undo_draw");
+  return last
+    ? h("p", {}, `${last.admin_name} fortrød en lodtrækning ${dateTime(last.at)}. Grund: “${last.reason}” `, h("a", { href: pathTo("log"), text: "Se loggen" }))
+    : null;
+}
+
 function closedView(onlyMine) {
   const card = (item) => {
     const names = interestedNames(item.id);
@@ -779,7 +791,8 @@ function closedView(onlyMine) {
   return [
     h("div", { class: "page-head" }, h("div", {},
       h("h1", { text: onlyMine ? "Mine ønsker" : "Afstemningen er lukket" }),
-      h("p", { class: "muted", text: "Under hver ting står, hvem der gerne vil have den. Der er ikke trukket lod endnu." }))),
+      h("p", { class: "muted", text: "Under hver ting står, hvem der gerne vil have den. Der er ikke trukket lod endnu." }),
+      undoneNote())),
     ...searchable(onlyMine ? wishes() : state.items, card),
   ];
 }
@@ -805,7 +818,8 @@ function drawnView(onlyMine) {
       h("h1", { text: onlyMine ? "Det har du fået" : "Der er trukket lod" }),
       h("p", { class: "muted", text: onlyMine
         ? (mine.length ? `${things(mine.length)} er dine.` : "Du har ikke fået nogen af tingene.")
-        : `Resultatet er endeligt. Du har fået ${things(mine.length)}.` }))),
+        : `Du har fået ${things(mine.length)}.` }),
+      undoneNote())),
     ...(onlyMine && !mine.length ? [] : searchable(onlyMine ? mine : state.items, card)),
   ];
 }
@@ -1100,12 +1114,12 @@ function phaseSection() {
       },
     })];
   } else if (state.phase === "closed") {
-    text = "Nu kan du trække lod om de ting, flere vil have. Det sker for alle ting på én gang og kan kun gøres én gang.";
+    text = "Nu kan du trække lod om de ting, flere vil have. Det sker for alle ting på én gang, og alle kan se resultatet med det samme.";
     buttons = [
       h("button", {
         class: "primary big",
         text: "Træk lod",
-        onclick: () => { if (confirm("Træk lod om alle ting nu? Det kan kun gøres én gang og kan ikke fortrydes.")) act("run_draw")(); },
+        onclick: () => { if (confirm("Træk lod om alle ting nu? Alle kan se resultatet med det samme.")) act("run_draw")(); },
       }),
       h("button", {
         text: "Genåbn afstemningen",
@@ -1434,11 +1448,188 @@ function suggestionsView(tabs) {
   return [bar, intro, holder];
 }
 
+// ---------------------------------------------------------------- hjælp og log
+
+const dateTime = (iso) => new Date(iso).toLocaleString("da-DK", { day: "numeric", month: "long", hour: "2-digit", minute: "2-digit" });
+
+// 12 tilfældige tegn uden dem, der ligner hinanden (0/o, 1/l/i).
+function newPassword() {
+  const chars = "abcdefghjkmnpqrstuvwxyz23456789";
+  const out = [];
+  while (out.length < 12) {
+    const [n] = crypto.getRandomValues(new Uint8Array(1));
+    if (n < 248) out.push(chars[n % 31]);
+  }
+  return [0, 4, 8].map((i) => out.slice(i, i + 4).join("")).join("-");
+}
+
+// Ét vindue til alle værktøjer: evt. en person, altid en grund, og så handlingen.
+function openToolDialog({ title, text, button, people, danger, run }) {
+  const person = people ? h("select", { required: true },
+    h("option", { value: "", text: "Vælg person" }),
+    people.map((p) => h("option", { value: p.id, text: p.display_name }))) : null;
+  const reason = h("textarea", { required: true, minlength: "3", maxlength: "500", rows: "2" });
+  const error = h("p", { class: "error small", hidden: true, role: "alert" });
+  const submit = h("button", { class: danger ? "danger" : "primary", type: "submit", text: button });
+  const dialog = h("dialog", { class: "pw-dialog edit-dialog", onclose: () => dialog.remove() },
+    h("form", {
+      onsubmit: async (event) => {
+        event.preventDefault();
+        error.hidden = true;
+        submit.disabled = true;
+        try {
+          const done = await run(person?.value, reason.value.trim());
+          dialog.close();
+          await refresh();
+          openDoneDialog(done);
+        } catch (err) {
+          console.error(err);
+          error.textContent = explain(err);
+          error.hidden = false;
+          submit.disabled = false;
+        }
+      },
+    },
+      h("h2", { text: title }),
+      h("p", { class: "muted", text }),
+      person ? h("label", {}, "Hvem?", person) : null,
+      h("label", {}, "Hvorfor? Hele familien kan se grunden i loggen.", reason),
+      error,
+      h("div", { class: "pw-actions" },
+        h("button", { type: "button", text: "Annullér", onclick: () => dialog.close() }),
+        submit)));
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
+function openDoneDialog({ title, text, secret }) {
+  const dialog = h("dialog", { class: "pw-dialog", onclose: () => dialog.remove() },
+    h("form", { onsubmit: (e) => { e.preventDefault(); dialog.close(); } },
+      h("h2", { text: title }),
+      h("p", { class: "muted", text }),
+      secret ? h("p", { class: "secret", text: secret }) : null,
+      h("div", { class: "pw-actions" }, h("button", { class: "primary", type: "submit", text: "Færdig" }))));
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
+function helpSection() {
+  const sorted = [...state.people].sort((a, b) => a.display_name.localeCompare(b.display_name, "da"));
+  const answered = new Set(state.progress.filter((p) => p.voted > 0).map((p) => p.user_id));
+  const heirs = sorted.filter((p) => !p.is_admin);
+  const voters = sorted.filter((p) => answered.has(p.id));
+  const tools = [
+    {
+      name: "En har glemt sit kodeord",
+      about: "Du får et nyt kodeord, som du giver videre. Personen kan selv skifte det bagefter.",
+      open: "Lav nyt kodeord",
+      title: "Nyt kodeord",
+      text: "Det gamle kodeord holder op med at virke, og personen bliver logget ud. Svarene bliver stående.",
+      button: "Lav nyt kodeord",
+      people: heirs,
+      run: async (target, why) => {
+        const secret = newPassword();
+        await must(db.rpc("set_user_password", { target, new_password: secret, why }));
+        return { title: `Nyt kodeord til ${nameOf(target)}`, text: "Skriv det ned nu. Det vises kun denne ene gang.", secret };
+      },
+    },
+    {
+      name: "En er logget ind et forkert sted",
+      about: "Logger personen ud på alle telefoner og computere.",
+      open: "Log en person ud",
+      title: "Log en person ud overalt",
+      text: "Personen skal logge ind igen med sit kodeord. En side, der allerede er åben, kan virke i op til en time.",
+      button: "Log ud",
+      people: heirs,
+      run: async (target, why) => {
+        await must(db.rpc("sign_out_user", { target, why }));
+        return { title: `${nameOf(target)} er logget ud`, text: "En side, der allerede er åben, kan virke i op til en time." };
+      },
+    },
+    {
+      name: "En vil begynde forfra",
+      about: "Sletter alle personens svar. Du kan hente dem tilbage fra loggen, mens afstemningen er åben.",
+      blocked: state.phase !== "voting" ? "Kan kun bruges, mens afstemningen er åben." : voters.length ? null : "Ingen har svaret på noget endnu.",
+      open: "Nulstil svar",
+      title: "Nulstil en persons svar",
+      text: "Alle personens svar slettes. De andres svar røres ikke.",
+      button: "Nulstil svar",
+      danger: true,
+      people: voters,
+      run: async (target, why) => {
+        const n = await must(db.rpc("reset_votes", { target, why }));
+        return { title: "Svarene er nulstillet", text: `${n} svar fra ${nameOf(target)} er fjernet. De kan hentes tilbage fra loggen.` };
+      },
+    },
+    {
+      name: "Lodtrækningen skal gå om",
+      about: "Fjerner resultatet og går tilbage til lukket afstemning. Svarene ændres ikke.",
+      blocked: state.phase !== "drawn" ? "Der er ikke trukket lod endnu." : null,
+      open: "Fortryd lodtrækningen",
+      title: "Fortryd lodtrækningen",
+      text: "Resultatet forsvinder for alle, og der skal trækkes lod igen om alle ting. Det nye resultat bliver et andet. Alle får at se, at du har fortrudt, og hvorfor.",
+      button: "Fortryd lodtrækningen",
+      danger: true,
+      run: async (_, why) => {
+        await must(db.rpc("undo_draw", { why }));
+        return { title: "Lodtrækningen er fortrudt", text: "Afstemningen er lukket igen. Du kan trække lod eller genåbne afstemningen under Overblik." };
+      },
+    },
+  ];
+  return h("section", { class: "panel" },
+    h("h2", { text: "Hvad driller?" }),
+    h("ul", { class: "tools" }, tools.map((t) => h("li", {},
+      h("div", {},
+        h("strong", { text: t.name }),
+        h("p", { class: "small muted", text: t.blocked ?? t.about })),
+      h("button", { type: "button", text: t.open, disabled: Boolean(t.blocked), onclick: () => openToolDialog(t) })))));
+}
+
+function logText(e) {
+  const who = e.target_name ?? "";
+  return {
+    close: "lukkede afstemningen",
+    reopen: "genåbnede afstemningen",
+    draw: "trak lod",
+    undo_draw: "fortrød lodtrækningen",
+    reset_votes: `nulstillede ${e.amount} svar fra ${who}`,
+    restore_votes: `hentede ${e.amount} svar tilbage for ${who}`,
+    set_password: `gav ${who} et nyt kodeord`,
+    sign_out: `loggede ${who} ud overalt`,
+  }[e.action] ?? e.action;
+}
+
+function logSection(tools) {
+  const canRestore = tools && state.phase === "voting";
+  return h("section", { class: "panel" },
+    tools ? h("h2", { text: "Log" }) : null,
+    h("p", { class: "muted center", text: "Her står, hvad administratoren har gjort. Alle i familien kan se loggen, og ingen kan rette i den fra siden." }),
+    state.log.length
+      ? h("ul", { class: "tools log" }, state.log.map((e) => h("li", {},
+          h("div", {},
+            h("strong", { text: `${e.admin_name} ${logText(e)}` }),
+            e.reason ? h("p", { class: "small", text: `Grund: ${e.reason}` }) : null,
+            h("p", { class: "small muted", text: dateTime(e.at) })),
+          canRestore && e.restorable
+            ? h("button", { type: "button", text: "Hent svar tilbage", onclick: () => openToolDialog({
+                title: `Hent svar tilbage for ${e.target_name}`,
+                text: "De slettede svar kommer tilbage. Har personen svaret igen på nogle af tingene, beholdes de nye svar.",
+                button: "Hent svar tilbage",
+                run: async (_, why) => {
+                  const n = await must(db.rpc("restore_votes", { entry: e.id, why }));
+                  return { title: "Svarene er tilbage", text: `${n} svar er hentet tilbage for ${e.target_name}.` };
+                },
+              }) })
+            : null)))
+      : h("p", { class: "empty", text: "Der er ikke sket noget endnu." }));
+}
+
 function adminView() {
   const tabs = [["overblik", "Overblik"]];
   if (state.suggestions.length) tabs.push(["forslag", "Forslag"]);
   tabs.push(["ting", "Ting"]);
   if (state.phase === "voting") tabs.push(["tilfoej", "Tilføj"]);
+  tabs.push(["hjaelp", "Hjælp"]);
   state.adminTab = tabs.some(([v]) => v === route().arg) ? route().arg : "overblik";
   const nav = () => h("div", { class: "toolbar-row center spaced" }, segments(tabs,
     state.adminTab,
@@ -1449,6 +1640,7 @@ function adminView() {
     overblik: () => [phaseSection(), outcomeSection(), suggestionTile(), progressSection()],
     ting: () => [itemsSection()],
     tilfoej: () => [uploadSection()],
+    hjaelp: () => [helpSection(), logSection(true)],
   }[state.adminTab]();
   return [h("h1", { class: "admin-title", text: "Administration" }), nav(), ...body];
 }
@@ -1469,6 +1661,7 @@ function render() {
   const { page, arg, sub } = route();
   const onlyMine = page === "oensker";
   if (page === "admin" && state.me.is_admin) content = adminView();
+  else if (page === "log") content = [h("h1", { class: "admin-title", text: "Log" }), logSection(false)];
   else if (state.phase === "closed") content = closedView(onlyMine);
   else if (state.phase === "drawn") content = drawnView(onlyMine);
   else if (page === "naeste") content = singleView(null);
@@ -1508,7 +1701,7 @@ function start() {
         state.sugCursor = null;
         state.uploadReport = null;
         // Billeder og valg fra den forrige person må ikke blive liggende på en delt computer.
-        for (const key of ["items", "votes", "results", "people", "progress", "activity", "suggestions"]) state[key] = [];
+        for (const key of ["items", "votes", "results", "people", "progress", "activity", "log", "suggestions"]) state[key] = [];
         state.thumbs = new Map();
         state.full = new Map();
         for (const d of document.querySelectorAll("dialog")) d.remove();
