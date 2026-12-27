@@ -1228,13 +1228,20 @@ function downloadCsv() {
 }
 
 // Kopi af alles valg, hvis noget går galt med lodtrækningen: én række pr. ting, én kolonne pr. person.
-async function downloadVotes() {
+async function downloadVotes(event) {
+  const button = event.currentTarget;
+  button.disabled = true;
   try {
     // Hent forfra. Er afstemningen genåbnet i mellemtiden, giver databasen kun egne svar, og kopien ville være forkert.
     await load();
+    render();
     if (state.phase === "voting") {
-      render();
       alert("Afstemningen er åben igen, så alles valg kan ikke hentes.");
+      return;
+    }
+    // Databasen tæller selv svarene. Passer tallet ikke, mangler der svar, og de ville stå som "Intet svar".
+    if (state.votes.length !== state.progress.reduce((sum, p) => sum + p.voted, 0)) {
+      alert("Kopien blev ikke gemt, fordi der manglede svar i den. Genindlæs siden, og prøv igen.");
       return;
     }
     const people = [...state.people].sort((a, b) => a.display_name.localeCompare(b.display_name, "da"));
@@ -1252,6 +1259,8 @@ async function downloadVotes() {
     saveCsv(rows, `arveportal-valg-${new Date().toLocaleDateString("sv-SE")}.csv`);
   } catch (err) {
     fail(err);
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -1263,7 +1272,8 @@ function saveCsv(rows, filename) {
   document.body.append(a);
   a.click();
   a.remove();
-  URL.revokeObjectURL(url);
+  // Først senere: nogle browsere er ikke færdige med at hente filen endnu.
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
 // ---------------------------------------------------------------- navn, beskrivelse, kategori
