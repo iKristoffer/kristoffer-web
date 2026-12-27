@@ -1119,13 +1119,14 @@ function phaseSection() {
       },
     })];
   } else if (state.phase === "closed") {
-    text = "Nu kan du trække lod om de ting, flere vil have. Det sker for alle ting på én gang, og alle kan se resultatet med det samme.";
+    text = "Nu kan du trække lod om de ting, flere vil have. Det sker for alle ting på én gang, og alle kan se resultatet med det samme. Hent først alles valg som regneark, så I har en kopi.";
     buttons = [
       h("button", {
         class: "primary big",
         text: "Træk lod",
         onclick: () => { if (confirm("Træk lod om alle ting nu? Alle kan se resultatet med det samme.")) act("run_draw")(); },
       }),
+      h("button", { text: "Hent alles valg som regneark", onclick: downloadVotes }),
       h("button", {
         text: "Genåbn afstemningen",
         onclick: () => { if (confirm("Genåbn afstemningen? Valgene bliver skjult igen.")) act("reopen_voting")(); },
@@ -1133,7 +1134,10 @@ function phaseSection() {
     ];
   } else {
     text = "Lodtrækningen er færdig, og alle kan se, hvem der har fået hvad.";
-    buttons = [h("button", { class: "primary big", text: "Hent resultatet som regneark", onclick: downloadCsv })];
+    buttons = [
+      h("button", { class: "primary big", text: "Hent resultatet som regneark", onclick: downloadCsv }),
+      h("button", { text: "Hent alles valg som regneark", onclick: downloadVotes }),
+    ];
   }
   return h("section", { class: "panel" },
     stepper,
@@ -1220,10 +1224,42 @@ function downloadCsv() {
       result ? result.candidates.map(nameOf).join(", ") : "",
     ]);
   }
+  saveCsv(rows, "arveportal-resultat.csv");
+}
+
+// Kopi af alles valg, hvis noget går galt med lodtrækningen: én række pr. ting, én kolonne pr. person.
+async function downloadVotes() {
+  try {
+    // Hent forfra. Er afstemningen genåbnet i mellemtiden, giver databasen kun egne svar, og kopien ville være forkert.
+    await load();
+    if (state.phase === "voting") {
+      render();
+      alert("Afstemningen er åben igen, så alles valg kan ikke hentes.");
+      return;
+    }
+    const people = [...state.people].sort((a, b) => a.display_name.localeCompare(b.display_name, "da"));
+    const answers = new Map(state.votes.map((v) => [`${v.item_id} ${v.user_id}`, v.interested ? "Ja" : "Nej"]));
+    const rows = [["Nr.", "Ting", "Sted", ...people.map((p) => p.display_name), "Id"]];
+    for (const item of state.items) {
+      rows.push([
+        item.item_no ?? "",
+        item.title,
+        item.place,
+        ...people.map((p) => answers.get(`${item.id} ${p.id}`) ?? "Intet svar"),
+        item.id,
+      ]);
+    }
+    saveCsv(rows, `arveportal-valg-${new Date().toLocaleDateString("sv-SE")}.csv`);
+  } catch (err) {
+    fail(err);
+  }
+}
+
+function saveCsv(rows, filename) {
   // Semikolon og BOM, så dansk Excel åbner filen rigtigt.
   const csv = "﻿" + rows.map((r) => r.map(csvCell).join(";")).join("\r\n");
   const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
-  const a = h("a", { href: url, download: "arveportal-resultat.csv" });
+  const a = h("a", { href: url, download: filename });
   document.body.append(a);
   a.click();
   a.remove();
